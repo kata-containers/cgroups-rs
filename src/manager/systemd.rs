@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use log::warn;
 use oci_spec::runtime::{LinuxCpu, LinuxMemory, LinuxPids, LinuxResources};
 use zbus::zvariant::Value as ZbusValue;
 
@@ -147,6 +148,13 @@ impl SystemdManager<'_> {
             props.push((id, value.into()));
         }
 
+        // TODO: systemd has no properties for the burst (cpu.max.burst /
+        // cpu.cfs_burst_us) or the rt settings (realtime_runtime /
+        // realtime_period), so they are ignored.
+        if linux_cpu.burst().is_some() {
+            warn!("CPU burst is unsupported with systemd, ignoring it");
+        }
+
         Ok(())
     }
 
@@ -259,6 +267,10 @@ impl Manager for SystemdManager<'_> {
         self.fs_manager.pids()
     }
 
+    /// Set the resources through the properties of the systemd unit.
+    ///
+    /// systemd has no properties for the CPU burst or the realtime CPU
+    /// settings, so these are ignored.
     fn set(&mut self, resources: &LinuxResources) -> Result<()> {
         let mut props = vec![];
 
