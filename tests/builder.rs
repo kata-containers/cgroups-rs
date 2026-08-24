@@ -11,6 +11,7 @@ use cgroups_rs::fs::cpu::*;
 use cgroups_rs::fs::devices::*;
 use cgroups_rs::fs::hugetlb::*;
 use cgroups_rs::fs::memory::*;
+use cgroups_rs::fs::misc::*;
 use cgroups_rs::fs::net_cls::*;
 use cgroups_rs::fs::pid::*;
 use cgroups_rs::fs::*;
@@ -164,6 +165,45 @@ pub fn test_blkio_res_build() {
     {
         let c: &BlkIoController = cg.controller_of().unwrap();
         assert_eq!(c.blkio().weight, 100);
+    }
+    cg.delete().unwrap();
+}
+
+/// Returns a misc resource with a nonzero capacity on this host, or `None`
+/// when there is no misc controller or no such resource. The kernel rejects
+/// limits on resources whose capacity is zero.
+fn misc_resource_with_capacity() -> Option<String> {
+    let root = cgroups_rs::fs::hierarchies::auto().root_control_group();
+    let misc: &MiscController = root.controller_of()?;
+    misc.capacity()
+        .ok()?
+        .into_iter()
+        .filter(|(_, capacity)| *capacity > 0)
+        .map(|(name, _)| name)
+        .min()
+}
+
+#[test]
+pub fn test_misc_res_build() {
+    let res_name = match misc_resource_with_capacity() {
+        Some(name) => name,
+        None => return,
+    };
+
+    let h = cgroups_rs::fs::hierarchies::auto();
+    let cg: Cgroup = CgroupBuilder::new("test_misc_res_build")
+        .misc()
+        .limit_value(&res_name, 2)
+        .done()
+        .build(h)
+        .unwrap();
+
+    {
+        let c: &MiscController = cg.controller_of().unwrap();
+        assert_eq!(
+            c.max().unwrap().get(&res_name),
+            Some(&MiscMaxValue::Value(2))
+        );
     }
     cg.delete().unwrap();
 }

@@ -10,6 +10,7 @@ use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
 
 use crate::fs::hierarchies::V1;
+use crate::fs::misc::MiscController;
 use crate::fs::{
     CgroupPid, ControllIdentifier, Controller, Controllers, Hierarchy, Resources, Subsystem,
 };
@@ -262,12 +263,16 @@ impl Cgroup {
             Subsystem::NetPrio(c) => c.delete(),
             Subsystem::HugeTlb(c) => c.delete(),
             Subsystem::Rdma(c) => c.delete(),
+            Subsystem::Misc(c) => c.delete(),
             Subsystem::Systemd(c) => c.delete(),
         })
     }
 
     /// Apply a set of resource limits to the control group.
     pub fn apply(&self, res: &Resources) -> Result<()> {
+        if !res.misc.maximum.is_empty() && !self.v2() {
+            self.ensure_v1_misc_dir()?;
+        }
         self.subsystems
             .iter()
             .try_fold((), |_, e| e.to_controller().apply(res))
@@ -353,6 +358,17 @@ impl Cgroup {
             .map_err(|e| Error::with_cause(WriteFailed(file_name.to_string(), val.to_string()), e))
     }
 
+    // Older v1 cgroups can predate misc support. Repair only that hierarchy
+    // before writing limits or moving tasks, since earlier writes aren't rolled back.
+    fn ensure_v1_misc_dir(&self) -> Result<()> {
+        if let Some(misc) = self.controller_of::<MiscController>() {
+            if !misc.path().is_dir() && self.exists() {
+                misc.create()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Attach a task to the control group.
     pub fn add_task(&self, tid: CgroupPid) -> Result<()> {
         if self.v2() {
@@ -375,6 +391,7 @@ impl Cgroup {
                 Err(Error::new(SubsystemsEmpty))
             }
         } else {
+            self.ensure_v1_misc_dir()?;
             self.subsystems()
                 .iter()
                 .try_for_each(|sub| sub.to_controller().add_task(&tid))
@@ -394,13 +411,14 @@ impl Cgroup {
                 Err(Error::new(SubsystemsEmpty))
             }
         } else {
+            self.ensure_v1_misc_dir()?;
             self.subsystems()
                 .iter()
                 .try_for_each(|sub| sub.to_controller().add_task_by_tgid(&tgid))
         }
     }
 
-    /// Resolve the requested controllers to the matching subsystems of this control group.
+    /// Validate the requested controllers, then prepare the misc directory if selected.
     ///
     /// This is only supported on cgroup v1.
     ///
@@ -408,7 +426,7 @@ impl Cgroup {
     /// [`ErrorKind::SubsystemsEmpty`] if `subsystems` is empty, and
     /// [`ErrorKind::SpecifiedControllers`] if any requested controller is not attached to this
     /// control group. Duplicate entries in `subsystems` are deduplicated.
-    fn subsystem_targets(&self, subsystems: &[Controllers]) -> Result<Vec<&Subsystem>> {
+    fn prepare_attachment_targets(&self, subsystems: &[Controllers]) -> Result<Vec<&Subsystem>> {
         if self.v2() {
             return Err(Error::new(CgroupVersion));
         }
@@ -428,6 +446,9 @@ impl Cgroup {
                 return Err(Error::new(SpecifiedControllers));
             }
         }
+        if subsystems.contains(&Controllers::Misc) {
+            self.ensure_v1_misc_dir()?;
+        }
         Ok(targets)
     }
 
@@ -445,11 +466,14 @@ impl Cgroup {
     /// control group. These checks run before any write, so a call that fails them attaches
     /// nothing. Duplicate entries in `subsystems` are deduplicated.
     ///
+    /// After validation, selecting `Controllers::Misc` creates a missing misc directory for
+    /// an existing cgroup. If creation fails, no memberships change.
+    ///
     /// The selected subsystems are then written one at a time. If a write fails, its error
     /// (such as [`ErrorKind::WriteFailed`]) is returned and the earlier writes are not rolled
     /// back, so the task can be left attached to only part of the selection.
     pub fn add_task_to_subsystems(&self, tid: CgroupPid, subsystems: &[Controllers]) -> Result<()> {
-        self.subsystem_targets(subsystems)?
+        self.prepare_attachment_targets(subsystems)?
             .iter()
             .try_for_each(|sub| sub.to_controller().add_task(&tid))
     }
@@ -468,6 +492,9 @@ impl Cgroup {
     /// control group. These checks run before any write, so a call that fails them attaches
     /// nothing. Duplicate entries in `subsystems` are deduplicated.
     ///
+    /// After validation, selecting `Controllers::Misc` creates a missing misc directory for
+    /// an existing cgroup. If creation fails, no memberships change.
+    ///
     /// The selected subsystems are then written one at a time. If a write fails, its error
     /// (such as [`ErrorKind::WriteFailed`]) is returned and the earlier writes are not rolled
     /// back, so the process can be left attached to only part of the selection.
@@ -476,7 +503,7 @@ impl Cgroup {
         tgid: CgroupPid,
         subsystems: &[Controllers],
     ) -> Result<()> {
-        self.subsystem_targets(subsystems)?
+        self.prepare_attachment_targets(subsystems)?
             .iter()
             .try_for_each(|sub| sub.to_controller().add_task_by_tgid(&tgid))
     }

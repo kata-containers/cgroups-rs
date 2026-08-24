@@ -19,6 +19,7 @@ use crate::fs::devices::DevicesController;
 use crate::fs::freezer::FreezerController;
 use crate::fs::hugetlb::HugeTlbController;
 use crate::fs::memory::MemController;
+use crate::fs::misc::MiscController;
 use crate::fs::net_cls::NetClsController;
 use crate::fs::net_prio::NetPrioController;
 use crate::fs::perf_event::PerfEventController;
@@ -167,6 +168,9 @@ impl Hierarchy for V1 {
         if let Some((point, root)) = self.get_mount_point(Controllers::Rdma) {
             subs.push(Subsystem::Rdma(RdmaController::new(point, root)));
         }
+        if let Some((point, root)) = self.get_mount_point(Controllers::Misc) {
+            subs.push(Subsystem::Misc(MiscController::new(point, root, false)));
+        }
         if let Some((point, root)) = self.get_mount_point(Controllers::Systemd) {
             subs.push(Subsystem::Systemd(SystemdController::new(
                 point, root, false,
@@ -273,6 +277,13 @@ impl Hierarchy for V2 {
                         true,
                     )));
                 }
+                "misc" => {
+                    subs.push(Subsystem::Misc(MiscController::new(
+                        self.root(),
+                        PathBuf::from(""),
+                        true,
+                    )));
+                }
                 _ => {}
             }
         }
@@ -361,6 +372,9 @@ pub fn auto() -> Box<dyn Hierarchy> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::error::ErrorKind;
+    use crate::fs::{MaxValue, MiscMaxValue, Resources};
+    use crate::CgroupPid;
 
     #[test]
     fn test_parse_mount() {
@@ -388,5 +402,184 @@ mod tests {
             let info = parse_mountinfo_for_line(mi.0).unwrap();
             assert_eq!(info, mi.1)
         }
+    }
+
+    fn v1_with_mounts(root: &Path, controllers: &[&str]) -> V1 {
+        V1 {
+            mountinfo: controllers
+                .iter()
+                .map(|name| Mountinfo {
+                    mount_root: PathBuf::from("/"),
+                    mount_point: root.join(name),
+                    fs_type: ("cgroup".to_string(), None),
+                    super_opts: vec!["rw".to_string(), name.to_string()],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn test_v1_subsystems_misc() {
+        let v1 = v1_with_mounts(Path::new("/sys/fs/cgroup"), &["misc"]);
+        let subs = v1.subsystems();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].controller_name(), "misc");
+    }
+
+    fn load_v1_group() -> (PathBuf, Cgroup) {
+        let root = std::env::temp_dir().join(format!("cgroups-rs-misc-{}", rand::random::<u64>()));
+        fs::create_dir(&root).unwrap();
+        let v1 = v1_with_mounts(&root, &["pids", "misc"]);
+        fs::create_dir(root.join("pids")).unwrap();
+        fs::create_dir(root.join("misc")).unwrap();
+        (root, Cgroup::load(Box::new(v1), "parent/group"))
+    }
+
+    #[test]
+    fn test_v1_apply_repairs_missing_misc_before_attachment() {
+        let (root, cg) = load_v1_group();
+        let misc = root.join("misc/parent/group");
+        let mut res = Resources::default();
+        res.misc
+            .maximum
+            .insert("sev".into(), MiscMaxValue::Value(4));
+
+        // Applying limits must not create a wholly absent cgroup.
+        assert!(cg.apply(&res).is_err());
+        assert!(!misc.exists());
+
+        fs::create_dir_all(root.join("pids/parent/group")).unwrap();
+        cg.apply(&Resources::default()).unwrap();
+        assert!(!misc.exists());
+
+        cg.apply(&res).unwrap();
+        assert_eq!(fs::read_to_string(misc.join("misc.max")).unwrap(), "sev 4");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_v1_misc_creation_failure_precedes_limit_writes() {
+        let (root, cg) = load_v1_group();
+        let pids = root.join("pids/parent/group");
+        fs::create_dir_all(&pids).unwrap();
+        fs::write(pids.join("pids.max"), "8").unwrap();
+        fs::write(root.join("misc/parent"), "").unwrap();
+
+        let mut res = Resources::default();
+        res.pid.maximum_number_of_processes = Some(MaxValue::Value(16));
+        res.misc.maximum.insert("sev".into(), MiscMaxValue::Max);
+        assert_eq!(cg.apply(&res).unwrap_err().kind(), &ErrorKind::FsError);
+        assert_eq!(fs::read_to_string(pids.join("pids.max")).unwrap(), "8");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_v1_attach_repairs_missing_misc() {
+        let (root, cg) = load_v1_group();
+        let pids = root.join("pids/parent/group");
+        let misc = root.join("misc/parent/group");
+
+        // Attaching to a wholly absent cgroup should still fail without creating it.
+        assert!(cg.add_task(CgroupPid::from(1)).is_err());
+        assert!(!misc.exists());
+
+        fs::create_dir_all(&pids).unwrap();
+        cg.add_task(CgroupPid::from(2)).unwrap();
+        assert_eq!(fs::read_to_string(pids.join("tasks")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(misc.join("tasks")).unwrap(), "2");
+
+        fs::remove_dir_all(&misc).unwrap();
+        cg.add_task_by_tgid(CgroupPid::from(3)).unwrap();
+        assert_eq!(fs::read_to_string(pids.join("cgroup.procs")).unwrap(), "3");
+        assert_eq!(fs::read_to_string(misc.join("cgroup.procs")).unwrap(), "3");
+
+        fs::write(misc.join("misc.max"), "sev 4").unwrap();
+        cg.add_task(CgroupPid::from(4)).unwrap();
+        assert_eq!(fs::read_to_string(misc.join("misc.max")).unwrap(), "sev 4");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_v1_selective_attach_repairs_only_selected_misc() {
+        let (root, cg) = load_v1_group();
+        let pids = root.join("pids/parent/group");
+        let misc = root.join("misc/parent/group");
+        fs::create_dir_all(&pids).unwrap();
+
+        let pid = CgroupPid::from(1);
+        cg.add_task_to_subsystems(pid, &[Controllers::Pids])
+            .unwrap();
+        cg.add_task_by_tgid_to_subsystems(pid, &[Controllers::Pids])
+            .unwrap();
+        assert!(!misc.exists());
+
+        let both = [Controllers::Pids, Controllers::Misc];
+        cg.add_task_to_subsystems(CgroupPid::from(2), &both)
+            .unwrap();
+        assert_eq!(fs::read_to_string(pids.join("tasks")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(misc.join("tasks")).unwrap(), "2");
+
+        fs::remove_dir_all(&misc).unwrap();
+        cg.add_task_by_tgid_to_subsystems(CgroupPid::from(3), &[Controllers::Misc])
+            .unwrap();
+        assert_eq!(fs::read_to_string(pids.join("cgroup.procs")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(misc.join("cgroup.procs")).unwrap(), "3");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_v1_selective_attach_validates_before_misc_repair() {
+        let (root, cg) = load_v1_group();
+        let pids = root.join("pids/parent/group");
+        fs::create_dir_all(&pids).unwrap();
+
+        let invalid = [Controllers::Pids, Controllers::Misc, Controllers::Cpu];
+        let pid = CgroupPid::from(1);
+        assert_eq!(
+            cg.add_task_to_subsystems(pid, &invalid).unwrap_err().kind(),
+            &ErrorKind::SpecifiedControllers
+        );
+        assert_eq!(
+            cg.add_task_by_tgid_to_subsystems(pid, &invalid)
+                .unwrap_err()
+                .kind(),
+            &ErrorKind::SpecifiedControllers
+        );
+        assert!(!root.join("misc/parent").exists());
+        assert!(!pids.join("tasks").exists());
+        assert!(!pids.join("cgroup.procs").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_v1_misc_creation_failure_precedes_attachment() {
+        let (root, cg) = load_v1_group();
+        let pids = root.join("pids/parent/group");
+        fs::create_dir_all(&pids).unwrap();
+        fs::write(pids.join("tasks"), "1").unwrap();
+        fs::write(pids.join("cgroup.procs"), "1").unwrap();
+        // A regular file blocks directory creation even when running as root.
+        fs::write(root.join("misc/parent"), "").unwrap();
+
+        let pid = CgroupPid::from(2);
+        assert_eq!(cg.add_task(pid).unwrap_err().kind(), &ErrorKind::FsError);
+        assert_eq!(
+            cg.add_task_by_tgid(pid).unwrap_err().kind(),
+            &ErrorKind::FsError
+        );
+        let both = [Controllers::Pids, Controllers::Misc];
+        assert_eq!(
+            cg.add_task_to_subsystems(pid, &both).unwrap_err().kind(),
+            &ErrorKind::FsError
+        );
+        assert_eq!(
+            cg.add_task_by_tgid_to_subsystems(pid, &both)
+                .unwrap_err()
+                .kind(),
+            &ErrorKind::FsError
+        );
+        assert_eq!(fs::read_to_string(pids.join("tasks")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(pids.join("cgroup.procs")).unwrap(), "1");
+        fs::remove_dir_all(root).unwrap();
     }
 }
