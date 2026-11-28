@@ -15,7 +15,7 @@ use crate::fs::{CgroupPid, ControllIdentifier, Controller, Hierarchy, Resources,
 use std::collections::HashMap;
 use std::convert::From;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const CGROUP_MODE_DOMAIN: &str = "domain";
 pub const CGROUP_MODE_DOMAIN_THREADED: &str = "domain threaded";
@@ -589,6 +589,63 @@ pub fn get_cgroups_relative_paths_by_pid(pid: u32) -> Result<HashMap<String, Str
     get_cgroups_relative_paths_by_path(path)
 }
 
+/// Returns the cgroup v2 path of process `pid`, relative to the root of the
+/// caller's cgroup namespace. A process in
+/// `/sys/fs/cgroup/system.slice/foo.service` gives `system.slice/foo.service`,
+/// and one in the root cgroup an empty path.
+///
+/// In unified mode this is the path [`Cgroup::load`] takes, as long as the
+/// hierarchy at `/sys/fs/cgroup` is mounted at the namespace root, as a
+/// cgroup2 mount made inside the namespace is. A mount of a subtree, such as
+/// a bind mount of one cgroup's directory, has a different root, and nothing
+/// here can tell. On a hybrid host the unified hierarchy is mounted elsewhere
+/// (usually `/sys/fs/cgroup/unified`), so the path is relative to that mount
+/// and doesn't fit this crate's hierarchies.
+///
+/// Fails with [`ErrorKind::InvalidPath`] when the kernel reports a path that
+/// can't be used: a cgroup outside the caller's cgroup namespace shows as
+/// `/../<path>`, one that has been removed has a ` (deleted)` suffix, and a
+/// name may not be valid UTF-8. A live cgroup whose name ends in
+/// ` (deleted)` reads the same as a removed one, so it is rejected too.
+/// Fails with [`ErrorKind::CgroupVersion`] when the process is in no v2
+/// cgroup, as on a host with cgroup v1 only.
+pub fn get_cgroup_v2_path_by_pid(pid: u32) -> Result<PathBuf> {
+    let path = format!("/proc/{}/cgroup", pid);
+    let content = fs::read(&path).map_err(|e| Error::with_cause(ReadFailed(path), e))?;
+    parse_cgroup_v2_path(&content)
+}
+
+/// Parses the cgroup v2 path out of `/proc/<pid>/cgroup` contents: the
+/// `<path>` of its `0::<path>` line.
+fn parse_cgroup_v2_path(content: &[u8]) -> Result<PathBuf> {
+    let invalid = |path: &[u8]| {
+        Error::with_cause(
+            InvalidPath,
+            Error::from_string(format!(
+                "cgroup v2 path {:?}",
+                String::from_utf8_lossy(path)
+            )),
+        )
+    };
+    // One line per hierarchy: the kernel rejects cgroup names with a `\n`,
+    // so that this file stays parsable. Not `lines()`, which also strips a
+    // `\r` that ends a cgroup name.
+    let path = content
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"0::"))
+        .ok_or_else(|| Error::new(CgroupVersion))?;
+    let path_str = std::str::from_utf8(path).map_err(|_| invalid(path))?;
+    let valid = path_str.starts_with('/')
+        && !path_str.ends_with(" (deleted)")
+        && Path::new(path_str)
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    if !valid {
+        return Err(invalid(path));
+    }
+    Ok(PathBuf::from(path_str.trim_start_matches('/')))
+}
+
 fn get_cgroup_destination(mut mount_root: String, pidpath: String) -> String {
     if mount_root == "/" {
         mount_root = String::from("");
@@ -633,4 +690,86 @@ fn get_cgroups_relative_paths_by_path(path: String) -> Result<HashMap<String, St
         }
     }
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cgroup_v2_path() {
+        let path = |content: &str| parse_cgroup_v2_path(content.as_bytes()).unwrap();
+        let err = |content: &str| parse_cgroup_v2_path(content.as_bytes()).unwrap_err();
+
+        assert_eq!(
+            path("0::/system.slice/foo.service\n"),
+            PathBuf::from("system.slice/foo.service")
+        );
+        // The root cgroup.
+        assert_eq!(path("0::/\n"), PathBuf::new());
+        // Hybrid mode: v1 lines come first, and may contain colons.
+        assert_eq!(
+            path("4:memory:/k.slice:cri-containerd:8\n0::/k.slice:cri-containerd:8\n"),
+            PathBuf::from("k.slice:cri-containerd:8")
+        );
+        // cgroup v1 only.
+        assert_eq!(err("4:memory:/foo\n").kind(), &CgroupVersion);
+        assert_eq!(err("").kind(), &CgroupVersion);
+        // Not absolute.
+        assert_eq!(err("0::foo\n").kind(), &InvalidPath);
+        assert_eq!(err("0::\n").kind(), &InvalidPath);
+        // Outside the reader's cgroup namespace, as the kernel shows it.
+        assert_eq!(err("0::/../foo\n").kind(), &InvalidPath);
+        assert_eq!(err("0::/a/../../foo\n").kind(), &InvalidPath);
+        // Removed.
+        assert_eq!(err("0::/foo (deleted)\n").kind(), &InvalidPath);
+        // A cgroup name may end in a carriage return.
+        assert_eq!(path("0::/foo\r\n"), PathBuf::from("foo\r"));
+        // Not UTF-8, which a path for Cgroup::load must be.
+        assert_eq!(
+            parse_cgroup_v2_path(b"0::/caf\xe9\n").unwrap_err().kind(),
+            &InvalidPath
+        );
+    }
+
+    #[test]
+    fn test_get_cgroup_v2_path_by_pid() {
+        if !crate::fs::hierarchies::is_cgroup2_unified_mode() {
+            eprintln!("skipping: not in cgroup v2 unified mode");
+            return;
+        }
+        let mountpoint = crate::fs::hierarchies::UNIFIED_MOUNTPOINT;
+        // The result can only be checked through the mount when the mount is
+        // of the namespace root, not of a subtree: the root field of its
+        // mountinfo line, as the kernel shows it to this process, is "/". The
+        // last line for the mount point is the mount that is visible there.
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let visible = mountinfo
+            .lines()
+            .rev()
+            .find(|line| line.split(' ').nth(4) == Some(mountpoint));
+        let at_root = visible.is_some_and(|line| {
+            line.split(' ').nth(3) == Some("/") && line.contains(" - cgroup2 ")
+        });
+        if !at_root {
+            eprintln!(
+                "skipping: {} is not cgroup2 at the namespace root",
+                mountpoint
+            );
+            return;
+        }
+        // Moved out of its cgroup namespace, this process is in a cgroup that
+        // can't be reached, which the function rightly rejects.
+        let content = fs::read_to_string("/proc/self/cgroup").unwrap();
+        if content
+            .split('\n')
+            .any(|line| line == "0::/.." || line.starts_with("0::/../"))
+        {
+            eprintln!("skipping: this process is outside its cgroup namespace");
+            return;
+        }
+        let path = get_cgroup_v2_path_by_pid(std::process::id()).unwrap();
+        let dir = Path::new(mountpoint).join(path);
+        assert!(dir.join("cgroup.procs").exists(), "{}", dir.display());
+    }
 }
