@@ -12,6 +12,7 @@ use log::warn;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::mpsc::Receiver;
 
 use crate::fs::error::ErrorKind::*;
@@ -86,6 +87,61 @@ fn parse_oom_control(s: String) -> Result<OomControl> {
         under_oom,
         oom_kill,
     })
+}
+
+/// Event counters from cgroup v2's `memory.events`, counted over the control
+/// group and its descendants.
+///
+/// A counter that the running kernel doesn't report reads as 0.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MemoryEvents {
+    /// How many times the control group was reclaimed from while under its
+    /// `memory.low` protection, because of high memory pressure.
+    pub low: u64,
+    /// How many times processes were throttled and routed to direct reclaim
+    /// because the control group went over `memory.high`.
+    pub high: u64,
+    /// How many times the control group's usage was about to go over
+    /// `memory.max`.
+    pub max: u64,
+    /// How many times the control group hit its limit and allocation was
+    /// about to fail.
+    pub oom: u64,
+    /// How many processes the OOM killer killed.
+    pub oom_kill: u64,
+    /// How many times a group OOM kill (`memory.oom.group`) happened.
+    pub oom_group_kill: u64,
+}
+
+/// Parses the contents of a `memory.events` file. Unknown keys are skipped, so
+/// that newer kernels keep working, but a known key with a bad value fails with
+/// `ParseError`.
+impl FromStr for MemoryEvents {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let mut events = MemoryEvents::default();
+        for line in s.lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let field = match key {
+                "low" => &mut events.low,
+                "high" => &mut events.high,
+                "max" => &mut events.max,
+                "oom" => &mut events.oom,
+                "oom_kill" => &mut events.oom_kill,
+                "oom_group_kill" => &mut events.oom_group_kill,
+                _ => continue,
+            };
+            *field = value
+                .trim()
+                .parse()
+                .map_err(|e| Error::with_cause(ParseError, e))?;
+        }
+        Ok(events)
+    }
 }
 
 /// Contains statistics about the NUMA locality of the control group's tasks.
@@ -973,6 +1029,19 @@ impl MemController {
         }
     }
 
+    /// Reads the control group's memory event counters from `memory.events`.
+    ///
+    /// Fails with `CgroupVersion` on cgroup v1, which has no such file, and
+    /// with the read or parse error otherwise rather than reporting zeros.
+    pub fn memory_events(&self) -> Result<MemoryEvents> {
+        if !self.v2 {
+            return Err(Error::new(CgroupVersion));
+        }
+        self.open_path("memory.events", false)
+            .and_then(read_string_from)
+            .and_then(|s| s.parse())
+    }
+
     pub fn register_oom_event(&self, key: &str) -> Result<Receiver<String>> {
         if self.v2 {
             events::notify_on_oom_v2(key, self.get_path())
@@ -1009,8 +1078,8 @@ impl<'a> From<&'a Subsystem> for &'a MemController {
 mod tests {
     use crate::fs::error::ErrorKind;
     use crate::fs::memory::{
-        parse_memory_stat, parse_numa_stat, parse_oom_control, MemController, MemoryStat, NumaStat,
-        OomControl,
+        parse_memory_stat, parse_numa_stat, parse_oom_control, MemController, MemoryEvents,
+        MemoryStat, NumaStat, OomControl,
     };
     use std::path::PathBuf;
 
@@ -1257,6 +1326,64 @@ total_unevictable 81920
 
         std::fs::write(dir.join("memory.swap.max"), "0\n").unwrap();
         assert_eq!(c.memswap().limit_in_bytes, 0);
+    }
+
+    #[test]
+    fn test_parse_memory_events() {
+        // A 6.x kernel, with sock_throttled, which isn't a field.
+        let events: MemoryEvents =
+            "low 1\nhigh 2\nmax 3\noom 4\noom_kill 5\noom_group_kill 6\nsock_throttled 7\n"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            events,
+            MemoryEvents {
+                low: 1,
+                high: 2,
+                max: 3,
+                oom: 4,
+                oom_kill: 5,
+                oom_group_kill: 6,
+            }
+        );
+
+        // Kernels before 5.17 have no oom_group_kill.
+        let events: MemoryEvents = "low 0\nhigh 0\nmax 9\noom 1\noom_kill 1\n".parse().unwrap();
+        assert_eq!(events.max, 9);
+        assert_eq!(events.oom_group_kill, 0);
+
+        assert_eq!("".parse::<MemoryEvents>().unwrap(), MemoryEvents::default());
+
+        // A bad value for a known key is an error, not a zero.
+        for bad in ["oom_kill x\n", "oom_kill -1\n"] {
+            assert_eq!(
+                bad.parse::<MemoryEvents>().unwrap_err().kind(),
+                &ErrorKind::ParseError
+            );
+        }
+    }
+
+    #[test]
+    fn test_memory_events() {
+        let tmp = TestDir::new();
+        let dir = &tmp.0;
+
+        let v1 = MemController::new(dir.clone(), dir.clone(), false);
+        assert_eq!(
+            v1.memory_events().unwrap_err().kind(),
+            &ErrorKind::CgroupVersion
+        );
+
+        let v2 = MemController::new(dir.clone(), dir.clone(), true);
+        assert!(matches!(
+            v2.memory_events().unwrap_err().kind(),
+            ErrorKind::ReadFailed(_)
+        ));
+
+        std::fs::write(dir.join("memory.events"), "oom 2\noom_kill 1\n").unwrap();
+        let events = v2.memory_events().unwrap();
+        assert_eq!(events.oom, 2);
+        assert_eq!(events.oom_kill, 1);
     }
 
     /// A directory that this test alone created, removed again on drop.
