@@ -5,7 +5,8 @@
 
 //! Simple unit tests about the CPU control groups system.
 use cgroups_rs::fs::cpu::CpuController;
-use cgroups_rs::fs::Cgroup;
+use cgroups_rs::fs::{Cgroup, Controller};
+use std::time::Duration;
 
 #[test]
 fn test_cfs_quota_and_periods() {
@@ -56,6 +57,33 @@ fn test_cfs_quota_and_periods() {
     let current_peroid = cpu_controller.cfs_period().unwrap();
     assert_eq!(-1, current_quota);
     assert_eq!(100000, current_peroid);
+
+    cg.delete().unwrap();
+}
+
+#[test]
+fn test_cpu_stat() {
+    let h = cgroups_rs::fs::hierarchies::auto();
+    let v2 = h.v2();
+    let cg = Cgroup::new(h, String::from("test_cpu_stat")).unwrap();
+    {
+        let cpu_controller: &CpuController = cg.controller_of().unwrap();
+        let stat = cpu_controller.cpu_stat().unwrap();
+        // Only v2 has usage times in cpu.stat. The bandwidth statistics are
+        // always there on v1, where cpu.stat exists only with bandwidth
+        // control, and on v2 when the cpu controller is enabled, which shows
+        // as a cpu.max file.
+        assert_eq!(stat.usage.is_some(), v2);
+        let bandwidth = !v2 || cpu_controller.path().join("cpu.max").exists();
+        if bandwidth {
+            assert_eq!(stat.nr_periods, Some(0));
+            assert_eq!(stat.nr_throttled, Some(0));
+            assert_eq!(stat.throttled, Some(Duration::ZERO));
+        } else {
+            assert_eq!(stat.nr_periods, None);
+            assert_eq!(stat.throttled, None);
+        }
+    }
 
     cg.delete().unwrap();
 }

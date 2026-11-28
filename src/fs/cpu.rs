@@ -12,6 +12,8 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
 
 use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
@@ -42,6 +44,86 @@ pub struct Cpu {
     ///
     /// Corresponds the `cpu.stat` file in `cpu` control group.
     pub stat: String,
+}
+
+/// CPU time statistics from a control group's `cpu.stat` file, in the same
+/// form on cgroup v1 and v2.
+///
+/// A statistic is `None` when the kernel doesn't report it. Which ones it
+/// reports depends on the version: v1 has no usage times (see
+/// [`CpuAcctController`](crate::fs::cpuacct::CpuAcctController)), v2 reports
+/// the bandwidth ones only when the `cpu` controller is enabled for the
+/// control group, and both have the burst ones from Linux 5.16.
+///
+/// The kernel keeps the counters (`nr_*`) in an `int`, so they wrap around
+/// after 2^32.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CpuStat {
+    /// CPU time used by the tasks (`usage_usec`, v2 only).
+    pub usage: Option<Duration>,
+    /// CPU time used in user mode (`user_usec`, v2 only).
+    pub user: Option<Duration>,
+    /// CPU time used in kernel mode (`system_usec`, v2 only).
+    pub system: Option<Duration>,
+    /// Number of enforcement intervals that have elapsed (`nr_periods`).
+    pub nr_periods: Option<u64>,
+    /// Number of times the group was throttled (`nr_throttled`).
+    pub nr_throttled: Option<u64>,
+    /// Total time the group was throttled for (`throttled_time` on v1,
+    /// `throttled_usec` on v2).
+    pub throttled: Option<Duration>,
+    /// Number of periods in which a burst happened (`nr_bursts`).
+    pub nr_bursts: Option<u64>,
+    /// Total time the group ran over its quota in bursts (`burst_time` on
+    /// v1, `burst_usec` on v2).
+    pub burst: Option<Duration>,
+}
+
+/// Parses the contents of a `cpu.stat` file, from either cgroup version: the
+/// key names tell the units apart. Unknown keys are skipped, so that newer
+/// kernels keep working, but a known key with a bad value fails with
+/// `ParseError`.
+impl FromStr for CpuStat {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let mut stat = CpuStat::default();
+        for line in s.lines() {
+            // A known key without a value fails to parse below.
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            let value = value.trim();
+            let n = || {
+                value
+                    .parse::<u64>()
+                    .map_err(|e| Error::with_cause(ParseError, e))
+            };
+            // The kernel prints these counters as a signed int, so once one
+            // passes i32::MAX it shows as negative: read it back as a u32.
+            let count = || {
+                value
+                    .parse::<u64>()
+                    .or_else(|_| value.parse::<i32>().map(|v| v as u32 as u64))
+                    .map_err(|e| Error::with_cause(ParseError, e))
+            };
+            let us = || n().map(Duration::from_micros);
+            let ns = || n().map(Duration::from_nanos);
+            match key {
+                "usage_usec" => stat.usage = Some(us()?),
+                "user_usec" => stat.user = Some(us()?),
+                "system_usec" => stat.system = Some(us()?),
+                "nr_periods" => stat.nr_periods = Some(count()?),
+                "nr_throttled" => stat.nr_throttled = Some(count()?),
+                "throttled_usec" => stat.throttled = Some(us()?),
+                "throttled_time" => stat.throttled = Some(ns()?),
+                "nr_bursts" => stat.nr_bursts = Some(count()?),
+                "burst_usec" => stat.burst = Some(us()?),
+                "burst_time" => stat.burst = Some(ns()?),
+                _ => {}
+            }
+        }
+        Ok(stat)
+    }
 }
 
 /// The current state of the control group and its processes.
@@ -135,6 +217,21 @@ impl CpuController {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    /// Reads the control group's CPU time statistics from `cpu.stat`.
+    ///
+    /// Unlike [`cpu`](Self::cpu), fails with the read or parse error rather
+    /// than returning nothing.
+    pub fn cpu_stat(&self) -> Result<CpuStat> {
+        let mut content = String::new();
+        self.open_path("cpu.stat", false)?
+            .read_to_string(&mut content)
+            .map_err(|e| {
+                let path = self.get_path().join("cpu.stat");
+                Error::with_cause(ReadFailed(path.display().to_string()), e)
+            })?;
+        content.parse()
     }
 
     /// Configures the CPU bandwidth (in relative relation to other control groups and this control
@@ -317,4 +414,138 @@ fn parse_cfs_quota_and_period(mut file: File) -> Result<CfsQuotaAndPeriod> {
         .map_err(|e| Error::with_cause(ParseError, e))?;
 
     Ok(CfsQuotaAndPeriod { quota, period })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cpu_stat_v2() {
+        // A 6.x kernel with the cpu controller enabled; nice_usec isn't a field.
+        let stat: CpuStat = "usage_usec 1500\nuser_usec 1000\nsystem_usec 500\nnice_usec 0\n\
+            nr_periods 10\nnr_throttled 2\nthrottled_usec 300\nnr_bursts 1\nburst_usec 40\n"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            stat,
+            CpuStat {
+                usage: Some(Duration::from_micros(1500)),
+                user: Some(Duration::from_micros(1000)),
+                system: Some(Duration::from_micros(500)),
+                nr_periods: Some(10),
+                nr_throttled: Some(2),
+                throttled: Some(Duration::from_micros(300)),
+                nr_bursts: Some(1),
+                burst: Some(Duration::from_micros(40)),
+            }
+        );
+
+        // Without the cpu controller, v2 reports only the usage times.
+        let stat: CpuStat = "usage_usec 1500\nuser_usec 1000\nsystem_usec 500\n"
+            .parse()
+            .unwrap();
+        assert_eq!(stat.usage, Some(Duration::from_micros(1500)));
+        assert_eq!(stat.nr_periods, None);
+        assert_eq!(stat.throttled, None);
+    }
+
+    #[test]
+    fn test_parse_cpu_stat_v1() {
+        // v1 reports times in nanoseconds, and no usage (that's cpuacct).
+        let stat: CpuStat =
+            "nr_periods 10\nnr_throttled 2\nthrottled_time 300000\nnr_bursts 1\nburst_time 40000\n"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            stat,
+            CpuStat {
+                nr_periods: Some(10),
+                nr_throttled: Some(2),
+                throttled: Some(Duration::from_micros(300)),
+                nr_bursts: Some(1),
+                burst: Some(Duration::from_micros(40)),
+                ..Default::default()
+            }
+        );
+
+        // Kernels before 5.16 have no burst statistics.
+        let stat: CpuStat = "nr_periods 0\nnr_throttled 0\nthrottled_time 0\n"
+            .parse()
+            .unwrap();
+        assert_eq!(stat.throttled, Some(Duration::ZERO));
+        assert_eq!(stat.nr_bursts, None);
+        assert_eq!(stat.burst, None);
+    }
+
+    #[test]
+    fn test_parse_cpu_stat_wrapped_counters() {
+        // The kernel prints the counters with %d, so past i32::MAX they read
+        // as negative; that's a count, not a parse error.
+        let stat: CpuStat = "nr_periods -2147483648\nnr_throttled -1\nnr_bursts 5\n"
+            .parse()
+            .unwrap();
+        assert_eq!(stat.nr_periods, Some(1 << 31));
+        assert_eq!(stat.nr_throttled, Some(u32::MAX as u64));
+        assert_eq!(stat.nr_bursts, Some(5));
+    }
+
+    #[test]
+    fn test_parse_cpu_stat_errors() {
+        assert_eq!("".parse::<CpuStat>().unwrap(), CpuStat::default());
+        // An unknown key may have any value, or none.
+        assert_eq!(
+            "wait_sum\nnew_key x\n".parse::<CpuStat>().unwrap(),
+            CpuStat::default()
+        );
+        // A bad or missing value for a known key is an error, not a zero.
+        for bad in [
+            "usage_usec x\n",
+            "usage_usec\n",
+            "nr_periods \n",
+            "throttled_time -1\n",
+            "throttled_time 1.5\n",
+            "nr_throttled 1.5\n",
+        ] {
+            assert_eq!(
+                bad.parse::<CpuStat>().unwrap_err().kind(),
+                &ErrorKind::ParseError,
+                "{:?}",
+                bad
+            );
+        }
+    }
+
+    /// A directory that this test alone created, removed again on drop.
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let name = format!("cgroups-rs-cpu-stat-{:016x}", rand::random::<u64>());
+            let dir = std::env::temp_dir().join(name);
+            // Not create_dir_all: an existing directory isn't ours to remove.
+            std::fs::create_dir(&dir).unwrap();
+            TestDir(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_cpu_stat() {
+        let dir = TestDir::new();
+        let c = CpuController::new(dir.0.clone(), dir.0.clone(), true);
+
+        assert!(matches!(
+            c.cpu_stat().unwrap_err().kind(),
+            ErrorKind::ReadFailed(_)
+        ));
+
+        std::fs::write(dir.0.join("cpu.stat"), "usage_usec 7\n").unwrap();
+        assert_eq!(c.cpu_stat().unwrap().usage, Some(Duration::from_micros(7)));
+    }
 }
