@@ -396,7 +396,8 @@ fn parse_memory_stat(s: String) -> Result<MemoryStat> {
 pub struct MemSwap {
     /// How many times the limit has been hit.
     pub fail_cnt: u64,
-    /// Memory and swap usage limit in bytes.
+    /// Memory and swap usage limit in bytes. On cgroup v2 this is the swap
+    /// limit alone, and -1 when it is `max` (unlimited).
     pub limit_in_bytes: i64,
     /// Current usage of memory and swap in bytes.
     pub usage_in_bytes: u64,
@@ -731,8 +732,8 @@ impl MemController {
                 .map(|x| *x.get("fail").unwrap_or(&0) as u64)
                 .unwrap_or(0),
             limit_in_bytes: self
-                .open_path("memory.swap.max", false)
-                .and_then(read_i64_from)
+                .get_max_value("memory.swap.max")
+                .map(|limit| limit.to_i64())
                 .unwrap_or(0),
             usage_in_bytes: self
                 .open_path("memory.swap.current", false)
@@ -1237,5 +1238,43 @@ total_unevictable 81920
             c.disable_oom_killer().unwrap_err().kind(),
             &ErrorKind::CgroupVersion
         );
+    }
+
+    #[test]
+    fn test_memswap_v2_limit() {
+        let tmp = TestDir::new();
+        let dir = &tmp.0;
+        let c = MemController::new(dir.clone(), dir.clone(), true);
+
+        // No swap accounting: the file is missing.
+        assert_eq!(c.memswap().limit_in_bytes, 0);
+
+        std::fs::write(dir.join("memory.swap.max"), "max\n").unwrap();
+        assert_eq!(c.memswap().limit_in_bytes, -1);
+
+        std::fs::write(dir.join("memory.swap.max"), "2097152\n").unwrap();
+        assert_eq!(c.memswap().limit_in_bytes, 2097152);
+
+        std::fs::write(dir.join("memory.swap.max"), "0\n").unwrap();
+        assert_eq!(c.memswap().limit_in_bytes, 0);
+    }
+
+    /// A directory that this test alone created, removed again on drop.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let name = format!("cgroups-rs-memory-{:016x}", rand::random::<u64>());
+            let dir = std::env::temp_dir().join(name);
+            // Not create_dir_all: an existing directory isn't ours to remove.
+            std::fs::create_dir(&dir).unwrap();
+            TestDir(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
