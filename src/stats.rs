@@ -43,8 +43,9 @@ pub struct CpuThrottlingStats {
     /// Throttled periods, read from `cpu.stat` from the line starting with
     /// `nr_throttled`. Set 0 if no data.
     pub throttled_periods: u64,
-    /// Throttled time, read from `cpu.stat` from the line starting with
-    /// `throttled_time`. Set 0 if no data.
+    /// Throttled time in nanoseconds, read from `cpu.stat` from the line
+    /// starting with `throttled_time` (cgroup v1) or `throttled_usec`
+    /// (cgroup v2, converted from microseconds). Set 0 if no data.
     pub throttled_time: u64,
 }
 

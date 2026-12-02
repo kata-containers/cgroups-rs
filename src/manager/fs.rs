@@ -523,7 +523,14 @@ impl FsManager {
 
         let periods = parse_value_from_tuples(&stats, "nr_periods").unwrap_or_default();
         let throttled_periods = parse_value_from_tuples(&stats, "nr_throttled").unwrap_or_default();
-        let throttled_time = parse_value_from_tuples(&stats, "throttled_time").unwrap_or_default();
+        let throttled_time = if self.v2() {
+            // Microseconds on v2, reported in nanoseconds as on v1.
+            parse_value_from_tuples::<u64>(&stats, "throttled_usec")
+                .map(|us| us.saturating_mul(1000))
+        } else {
+            parse_value_from_tuples(&stats, "throttled_time")
+        }
+        .unwrap_or_default();
 
         Ok(CpuThrottlingStats {
             periods,
