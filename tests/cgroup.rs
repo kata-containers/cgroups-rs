@@ -271,5 +271,9 @@ fn test_cgroup_v2() {
     println!("memswap {:?}", memswap);
     assert_eq!(swp, memswap.limit_in_bytes);
 
+    // -1 writes `max`, which reads back as -1 rather than 0.
+    mem_controller.set_memswap_limit(-1).unwrap();
+    assert_eq!(-1, mem_controller.memswap().limit_in_bytes);
+
     cg.delete().unwrap();
 }
