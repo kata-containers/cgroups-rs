@@ -4,7 +4,7 @@
 //
 
 //! Integration tests about the hugetlb subsystem
-use cgroups_rs::fs::memory::{MemController, SetMemory};
+use cgroups_rs::fs::memory::{MemController, MemoryEvents, SetMemory};
 use cgroups_rs::fs::{Cgroup, Controller, MaxValue};
 
 #[test]
@@ -99,6 +99,26 @@ fn set_mem_v2() {
         assert_eq!(m.min, Some(MaxValue::Value(1024 * 1024 * 4)));
         assert_eq!(m.max, Some(MaxValue::Value(1024 * 1024 * 1024 * 2)));
         assert_eq!(m.high, Some(MaxValue::Max));
+    }
+
+    cg.delete().unwrap();
+}
+
+#[test]
+fn memory_events_v2() {
+    let h = cgroups_rs::fs::hierarchies::auto();
+    if !h.v2() {
+        return;
+    }
+
+    let cg = Cgroup::new(h, String::from("memory_events_v2")).unwrap();
+    {
+        let mem_controller: &MemController = cg.controller_of().unwrap();
+        // A new cgroup has no events yet.
+        assert_eq!(
+            mem_controller.memory_events().unwrap(),
+            MemoryEvents::default()
+        );
     }
 
     cg.delete().unwrap();
