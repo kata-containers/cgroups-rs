@@ -194,7 +194,10 @@ fn register_memory_event(
             if !Path::new(&event_control_path).exists() {
                 return;
             }
-            sender.send(key.clone()).unwrap();
+            // The caller has dropped the receiver: nobody is listening.
+            if sender.send(key.clone()).is_err() {
+                return;
+            }
         }
     });
 
