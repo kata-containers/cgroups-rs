@@ -10,7 +10,9 @@ use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
 
 use crate::fs::hierarchies::V1;
-use crate::fs::{CgroupPid, ControllIdentifier, Controller, Hierarchy, Resources, Subsystem};
+use crate::fs::{
+    CgroupPid, ControllIdentifier, Controller, Controllers, Hierarchy, Resources, Subsystem,
+};
 
 use std::collections::HashMap;
 use std::convert::From;
@@ -396,6 +398,87 @@ impl Cgroup {
                 .iter()
                 .try_for_each(|sub| sub.to_controller().add_task_by_tgid(&tgid))
         }
+    }
+
+    /// Resolve the requested controllers to the matching subsystems of this control group.
+    ///
+    /// This is only supported on cgroup v1.
+    ///
+    /// Returns [`ErrorKind::CgroupVersion`] on a cgroup v2 unified hierarchy,
+    /// [`ErrorKind::SubsystemsEmpty`] if `subsystems` is empty, and
+    /// [`ErrorKind::SpecifiedControllers`] if any requested controller is not attached to this
+    /// control group. Duplicate entries in `subsystems` are deduplicated.
+    fn subsystem_targets(&self, subsystems: &[Controllers]) -> Result<Vec<&Subsystem>> {
+        if self.v2() {
+            return Err(Error::new(CgroupVersion));
+        }
+        if subsystems.is_empty() {
+            return Err(Error::new(SubsystemsEmpty));
+        }
+        let targets: Vec<&Subsystem> = self
+            .subsystems()
+            .iter()
+            .filter(|s| subsystems.contains(&s.to_controller().control_type()))
+            .collect();
+        for requested in subsystems {
+            if !targets
+                .iter()
+                .any(|s| s.to_controller().control_type() == *requested)
+            {
+                return Err(Error::new(SpecifiedControllers));
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Attach a task to a subset of subsystems in the control group.
+    ///
+    /// This is only supported on cgroup v1. In cgroup v1 a task belongs to exactly one control
+    /// group per hierarchy, and several controllers can be mounted on the same hierarchy (for
+    /// example `cpu,cpuacct`). Attaching the task to one controller of such a hierarchy also
+    /// moves it for every other controller mounted there, even if those controllers are not
+    /// listed in `subsystems`.
+    ///
+    /// Returns [`ErrorKind::CgroupVersion`] on a cgroup v2 unified hierarchy,
+    /// [`ErrorKind::SubsystemsEmpty`] if `subsystems` is empty, and
+    /// [`ErrorKind::SpecifiedControllers`] if any requested controller is not attached to this
+    /// control group. These checks run before any write, so a call that fails them attaches
+    /// nothing. Duplicate entries in `subsystems` are deduplicated.
+    ///
+    /// The selected subsystems are then written one at a time. If a write fails, its error
+    /// (such as [`ErrorKind::WriteFailed`]) is returned and the earlier writes are not rolled
+    /// back, so the task can be left attached to only part of the selection.
+    pub fn add_task_to_subsystems(&self, tid: CgroupPid, subsystems: &[Controllers]) -> Result<()> {
+        self.subsystem_targets(subsystems)?
+            .iter()
+            .try_for_each(|sub| sub.to_controller().add_task(&tid))
+    }
+
+    /// Attach tasks to a subset of subsystems in the control group by thread group id.
+    ///
+    /// This is only supported on cgroup v1. In cgroup v1 a process belongs to exactly one
+    /// control group per hierarchy, and several controllers can be mounted on the same
+    /// hierarchy (for example `cpu,cpuacct`). Attaching the process to one controller of such a
+    /// hierarchy also moves it for every other controller mounted there, even if those
+    /// controllers are not listed in `subsystems`.
+    ///
+    /// Returns [`ErrorKind::CgroupVersion`] on a cgroup v2 unified hierarchy,
+    /// [`ErrorKind::SubsystemsEmpty`] if `subsystems` is empty, and
+    /// [`ErrorKind::SpecifiedControllers`] if any requested controller is not attached to this
+    /// control group. These checks run before any write, so a call that fails them attaches
+    /// nothing. Duplicate entries in `subsystems` are deduplicated.
+    ///
+    /// The selected subsystems are then written one at a time. If a write fails, its error
+    /// (such as [`ErrorKind::WriteFailed`]) is returned and the earlier writes are not rolled
+    /// back, so the process can be left attached to only part of the selection.
+    pub fn add_task_by_tgid_to_subsystems(
+        &self,
+        tgid: CgroupPid,
+        subsystems: &[Controllers],
+    ) -> Result<()> {
+        self.subsystem_targets(subsystems)?
+            .iter()
+            .try_for_each(|sub| sub.to_controller().add_task_by_tgid(&tgid))
     }
 
     /// set cgroup.type
