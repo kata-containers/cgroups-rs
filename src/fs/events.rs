@@ -16,7 +16,7 @@ use std::thread;
 use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
 
-fn read_oom_count(path: &Path) -> Result<u64> {
+fn read_oom_kill_count(path: &Path) -> Result<u64> {
     let file = File::open(path)
         .map_err(|e| Error::with_cause(ReadFailed(path.display().to_string()), e))?;
     let reader = BufReader::new(file);
@@ -26,7 +26,7 @@ fn read_oom_count(path: &Path) -> Result<u64> {
 
         let mut parts = line.split_whitespace();
         if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            if key == "oom" {
+            if key == "oom_kill" {
                 let count: u64 = value
                     .parse::<u64>()
                     .map_err(|e| Error::with_cause(ParseError, e))?;
@@ -34,11 +34,11 @@ fn read_oom_count(path: &Path) -> Result<u64> {
             }
         }
     }
-    Err(Error::from_string("oom not found".to_string()))
+    Err(Error::from_string("oom_kill not found".to_string()))
 }
 
-// notify_on_oom returns channel on which you can expect event about OOM,
-// if cgroup was destroyed without OOM this channel will be closed.
+// notify_on_oom_v2 sends `key` each time oom_kill in memory.events goes up.
+// The channel is closed when the cgroup is removed.
 pub fn notify_on_oom_v2(key: &str, dir: &Path) -> Result<Receiver<String>> {
     let path = dir.join("memory.events");
     let parent = dir
@@ -62,7 +62,7 @@ pub fn notify_on_oom_v2(key: &str, dir: &Path) -> Result<Receiver<String>> {
 
     // Establish both watches before taking the baseline so changes after the
     // baseline read and removal during registration have queued events.
-    let mut base = read_oom_count(&path)?;
+    let mut base = read_oom_kill_count(&path)?;
     let (sender, receiver) = mpsc::channel();
     let key = key.to_string();
     let cgroup_name = cgroup_name.to_os_string();
@@ -86,7 +86,7 @@ pub fn notify_on_oom_v2(key: &str, dir: &Path) -> Result<Receiver<String>> {
                 if !dir.exists() {
                     return;
                 }
-                let count = match read_oom_count(&path) {
+                let count = match read_oom_kill_count(&path) {
                     Ok(count) => count,
                     Err(_) => return,
                 };
@@ -117,7 +117,7 @@ pub fn notify_on_oom_v2(key: &str, dir: &Path) -> Result<Receiver<String>> {
             }
 
             if event.wd == events_watch && event.mask.intersects(AddWatchFlags::IN_MODIFY) {
-                let count = match read_oom_count(&path) {
+                let count = match read_oom_kill_count(&path) {
                     Ok(count) => count,
                     Err(_) => return,
                 };
@@ -227,7 +227,7 @@ mod tests {
 
     // Overwrite a watched fixture in place. Truncating (fs::write) would
     // itself emit an IN_MODIFY that the watcher may observe while the file
-    // is empty, failing read_oom_count and disconnecting the channel.
+    // is empty, failing read_oom_kill_count and disconnecting the channel.
     // The replacement must have the same length as the current contents.
     fn write_no_trunc(path: &Path, contents: &str) {
         let mut file = OpenOptions::new()
@@ -240,28 +240,28 @@ mod tests {
     }
 
     #[test]
-    fn test_read_oom_count() {
+    fn test_read_oom_kill_count() {
         let dir = test_dir();
         let path = dir.join("memory.events");
 
         // full format, including the newer sock_throttled line
         fs::write(
             &path,
-            "low 0\nhigh 0\nmax 0\noom 3\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n",
+            "low 0\nhigh 0\nmax 0\noom 3\noom_kill 2\noom_group_kill 0\nsock_throttled 0\n",
         )
         .unwrap();
-        assert_eq!(read_oom_count(&path).unwrap(), 3);
+        assert_eq!(read_oom_kill_count(&path).unwrap(), 2);
 
         // line order must not matter, and missing lines are fine (older kernels)
-        fs::write(&path, "oom 7\nlow 0\n").unwrap();
-        assert_eq!(read_oom_count(&path).unwrap(), 7);
+        fs::write(&path, "oom_kill 7\nlow 0\n").unwrap();
+        assert_eq!(read_oom_kill_count(&path).unwrap(), 7);
 
-        // key absent -> error
-        fs::write(&path, "low 0\nhigh 0\n").unwrap();
-        assert!(read_oom_count(&path).is_err());
+        // key absent -> error, even with an oom line
+        fs::write(&path, "low 0\nhigh 0\noom 1\n").unwrap();
+        assert!(read_oom_kill_count(&path).is_err());
 
         // file absent -> error
-        assert!(read_oom_count(&dir.join("nope")).is_err());
+        assert!(read_oom_kill_count(&dir.join("nope")).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -280,15 +280,15 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         );
 
-        // A kill-count change without a new OOM must not notify.
-        write_no_trunc(&events, "low 0\nhigh 0\nmax 0\noom 5\noom_kill 1\n");
+        // An OOM without a kill must not notify.
+        write_no_trunc(&events, "low 0\nhigh 0\nmax 0\noom 6\noom_kill 0\n");
         assert_eq!(
             rx.recv_timeout(Duration::from_millis(200)),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
 
-        // One new OOM produces exactly one notification.
-        write_no_trunc(&events, "low 0\nhigh 0\nmax 0\noom 6\noom_kill 1\n");
+        // One new kill produces exactly one notification.
+        write_no_trunc(&events, "low 0\nhigh 0\nmax 0\noom 7\noom_kill 1\n");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "test-key");
 
         // no duplicate flood while the count stays the same
@@ -297,8 +297,9 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         );
 
-        // A second OOM is notified again.
-        write_no_trunc(&events, "low 0\nhigh 0\nmax 0\noom 7\noom_kill 1\n");
+        // A kill by the system-wide OOM killer leaves oom alone, and is
+        // notified too.
+        write_no_trunc(&events, "low 0\nhigh 0\nmax 0\noom 7\noom_kill 2\n");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "test-key");
 
         // Destroying the cgroup closes the channel.

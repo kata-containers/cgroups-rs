@@ -973,6 +973,8 @@ impl MemController {
         }
     }
 
+    /// Sends `key` on a process killed by the OOM killer on v2, and on each
+    /// OOM, killed or not, on v1.
     pub fn register_oom_event(&self, key: &str) -> Result<Receiver<String>> {
         if self.v2 {
             events::notify_on_oom_v2(key, self.get_path())
