@@ -5,7 +5,7 @@
 
 //! Simple unit tests about the CPU control groups system.
 use cgroups_rs::fs::cpu::CpuController;
-use cgroups_rs::fs::{Cgroup, Controller};
+use cgroups_rs::fs::{Cgroup, Controller, CpuResources, Resources};
 use std::time::Duration;
 
 #[test]
@@ -83,6 +83,61 @@ fn test_cpu_stat() {
             assert_eq!(stat.nr_periods, None);
             assert_eq!(stat.throttled, None);
         }
+    }
+
+    cg.delete().unwrap();
+}
+
+#[test]
+fn test_cfs_burst() {
+    let h = cgroups_rs::fs::hierarchies::auto();
+    let cg = Cgroup::new(h, String::from("test_cfs_burst")).unwrap();
+
+    let cpu_controller: &CpuController = cg.controller_of().unwrap();
+
+    // The burst needs Linux 5.14 or later and, on cgroup v2, the cpu
+    // controller enabled.
+    if !cpu_controller.cfs_burst_supported().unwrap() {
+        eprintln!("skipping test_cfs_burst: CPU burst unavailable");
+        cg.delete().unwrap();
+        return;
+    }
+
+    // verify default value
+    let current_burst = cpu_controller.cfs_burst().unwrap();
+    assert_eq!(0, current_burst);
+
+    // case 1 set burst
+    cpu_controller.set_cfs_burst(100000).unwrap();
+    let current_burst = cpu_controller.cfs_burst().unwrap();
+    assert_eq!(100000, current_burst);
+
+    // case 2 reset burst to 0
+    cpu_controller.set_cfs_burst(0).unwrap();
+    let current_burst = cpu_controller.cfs_burst().unwrap();
+    assert_eq!(0, current_burst);
+
+    // case 3 apply quota and burst together. Lowering the quota below the
+    // old burst fails if the quota is written first, and raising the burst
+    // above the old quota fails if the burst is. The last pair removes
+    // the quota so the burst can exceed the previous limit.
+    for (quota, burst) in [
+        (50000i64, 50000u64),
+        (20000, 10000),
+        (50000, 40000),
+        (-1, 80000),
+    ] {
+        let res = Resources {
+            cpu: CpuResources {
+                quota: Some(quota),
+                burst: Some(burst),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cg.apply(&res).unwrap();
+        assert_eq!(quota, cpu_controller.cfs_quota().unwrap());
+        assert_eq!(burst, cpu_controller.cfs_burst().unwrap());
     }
 
     cg.delete().unwrap();

@@ -599,6 +599,9 @@ pub struct CpuResources {
     pub quota: Option<i64>,
     /// Period of time in microseconds.
     pub period: Option<u64>,
+    /// In one `period`, how much longer than `quota` the tasks can run in microseconds, out of
+    /// the quota they left unused in earlier periods. Requires Linux 5.14 or later.
+    pub burst: Option<u64>,
     /// This is currently a no-operation.
     pub realtime_runtime: Option<i64>,
     /// This is currently a no-operation.

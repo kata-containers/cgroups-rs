@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
+use log::warn;
 use oci_spec::runtime::{
     LinuxBlockIo, LinuxCpu, LinuxDeviceCgroup, LinuxHugepageLimit, LinuxMemory, LinuxNetwork,
     LinuxPids, LinuxResources,
@@ -143,24 +144,48 @@ impl FsManager {
 
     fn set_cpu(&self, linux_cpu: &LinuxCpu) -> Result<()> {
         let controller: &CpuController = self.controller()?;
+        let period = linux_cpu.period();
+        let quota = controller.validate_cfs_quota_and_period(linux_cpu.quota(), period)?;
 
-        if let Some(shares) = linux_cpu.shares() {
+        // Ignore the burst where the cgroup has none, rather than failing the
+        // whole update: it needs Linux 5.14 or later and, on cgroup v2, the
+        // cpu controller enabled.
+        let mut burst = linux_cpu.burst();
+        if burst.is_some() && !controller.cfs_burst_supported()? {
+            warn!(
+                "CPU burst is unavailable in {}, ignoring it",
+                controller.path().display()
+            );
+            burst = None;
+        }
+
+        let shares = linux_cpu.shares().filter(|&s| s != 0);
+        let other_writes = period.is_some() || shares.is_some();
+        let (early_burst, late_burst) = controller.split_cfs_burst(quota, burst, other_writes)?;
+
+        if let Some(shares) = shares {
             let shares = if self.v2() {
                 conv::cpu_shares_to_cgroup_v2(shares)
             } else {
                 shares
             };
-            if shares != 0 {
-                controller.set_shares(shares)?;
-            }
+            controller.set_shares(shares)?;
         }
 
-        if let Some(quota) = linux_cpu.quota() {
+        if let Some(burst) = early_burst {
+            controller.set_cfs_burst(burst)?;
+        }
+
+        if let Some(quota) = quota {
             controller.set_cfs_quota(quota)?;
         }
 
-        if let Some(period) = linux_cpu.period() {
+        if let Some(period) = period {
             controller.set_cfs_period(period)?;
+        }
+
+        if let Some(burst) = late_burst {
+            controller.set_cfs_burst(burst)?;
         }
 
         if let Some(rt_runtime) = linux_cpu.realtime_runtime() {
@@ -1295,6 +1320,147 @@ mod tests {
             assert_eq!(period, 100000);
             assert_eq!(quota, 100000);
         })
+    }
+
+    #[test]
+    fn test_set_cpu_burst() {
+        let mut manager = new_manager();
+        let cpu = LinuxCpuBuilder::default().burst(10000u64).build().unwrap();
+        let burst_only = LinuxResourcesBuilder::default().cpu(cpu).build().unwrap();
+
+        // Before add_proc creates the cgroup, a burst-only update must fail.
+        let err = manager.set(&burst_only).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Cgroupfs(e) if matches!(e.kind(), FsErrorKind::ReadFailed(_))
+        ));
+
+        let mut child = spawn_sleep_inf();
+        manager
+            .add_proc(CgroupPid {
+                pid: child.id() as u64,
+            })
+            .unwrap();
+
+        manager.set(&burst_only).unwrap();
+        let controller: &CpuController = manager.controller().unwrap();
+        // An existing cgroup without a burst file ignores the request.
+        let supported = controller.cfs_burst_supported().unwrap();
+        if supported {
+            assert_eq!(controller.cfs_burst().unwrap(), 10000);
+        }
+
+        // Lowering the quota below the old burst fails if the quota is
+        // written first, and raising the burst above the old quota fails if
+        // the burst is.
+        for (quota, burst) in [(50000i64, 50000u64), (20000, 10000), (50000, 40000)] {
+            let linux_cpu = LinuxCpuBuilder::default()
+                .quota(quota)
+                .burst(burst)
+                .build()
+                .unwrap();
+            let linux_resources = LinuxResourcesBuilder::default()
+                .cpu(linux_cpu)
+                .build()
+                .unwrap();
+            manager.set(&linux_resources).unwrap();
+
+            let controller: &CpuController = manager.controller().unwrap();
+            assert_eq!(controller.cfs_quota().unwrap(), quota);
+            if supported {
+                assert_eq!(controller.cfs_burst().unwrap(), burst);
+            }
+        }
+
+        manager.destroy().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn test_set_cpu_burst_failures() {
+        fn assert_rejected_write(err: FsError, file: &str) {
+            assert!(
+                matches!(err.kind(), FsErrorKind::WriteFailed(name, _) if name == file),
+                "expected a write failure on {}, got {:?}",
+                file,
+                err
+            );
+            let cause = std::error::Error::source(&err)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.raw_os_error(), Some(libc::EINVAL));
+        }
+
+        let mut manager = new_manager();
+        manager.create_cgroups().unwrap();
+        let controller: &CpuController = manager.controller().unwrap();
+        if !controller.cfs_burst_supported().unwrap() {
+            eprintln!("skipping test_set_cpu_burst_failures: CPU burst unavailable");
+            manager.destroy().unwrap();
+            return;
+        }
+
+        controller.set_cfs_quota(50000).unwrap();
+        controller.set_cfs_burst(10000).unwrap();
+        let period = controller.cfs_period().unwrap();
+        let shares = controller.shares().unwrap();
+        let (quota_file, burst_file) = if manager.v2() {
+            ("cpu.max", "cpu.max.burst")
+        } else {
+            ("cpu.cfs_quota_us", "cpu.cfs_burst_us")
+        };
+        let mut check_failure = |cpu: LinuxCpuBuilder| {
+            let resources = LinuxResourcesBuilder::default()
+                .cpu(cpu.build().unwrap())
+                .build()
+                .unwrap();
+            let err = manager.set(&resources).unwrap_err();
+            let controller: &CpuController = manager.controller().unwrap();
+            assert_eq!(controller.cfs_quota().unwrap(), 50000);
+            assert_eq!(controller.cfs_burst().unwrap(), 10000);
+            assert_eq!(controller.cfs_period().unwrap(), period);
+            assert_eq!(controller.shares().unwrap(), shares);
+            match err {
+                Error::Cgroupfs(err) => err,
+                err => panic!("unexpected manager error: {:?}", err),
+            }
+        };
+
+        // Reject invalid requests before writing even a valid burst or quota.
+        for cpu in [
+            LinuxCpuBuilder::default().quota(20000i64).burst(40000u64),
+            LinuxCpuBuilder::default().quota(20000i64).burst(80000u64),
+            LinuxCpuBuilder::default().quota(500i64).burst(250u64),
+            LinuxCpuBuilder::default().quota(-1i64).burst(u64::MAX),
+            LinuxCpuBuilder::default().burst(u64::MAX),
+            // Check the omitted setting before changing the period or shares.
+            LinuxCpuBuilder::default().period(200000u64).quota(5000i64),
+            LinuxCpuBuilder::default().period(200000u64).burst(80000u64),
+            LinuxCpuBuilder::default().shares(2048u64).burst(80000u64),
+            LinuxCpuBuilder::default()
+                .quota(100000i64)
+                .period(500u64)
+                .burst(80000u64),
+            LinuxCpuBuilder::default()
+                .quota(100000i64)
+                .period(1_000_001u64),
+        ] {
+            let err = check_failure(cpu);
+            assert_eq!(err.kind(), &FsErrorKind::InvalidOperation);
+        }
+
+        // With only one setting requested, the kernel checks it against the other.
+        for (cpu, file) in [
+            (LinuxCpuBuilder::default().quota(5000i64), quota_file),
+            (LinuxCpuBuilder::default().burst(80000u64), burst_file),
+        ] {
+            let err = check_failure(cpu);
+            assert_rejected_write(err, file);
+        }
+
+        manager.destroy().unwrap();
     }
 
     #[test]

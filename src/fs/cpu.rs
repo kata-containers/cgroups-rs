@@ -24,6 +24,9 @@ use crate::fs::{
     MaxValue, Resources, Subsystem,
 };
 
+// Linux defines max_cfs_runtime as MAX_BW microseconds with BW_SHIFT = 20.
+const MAX_RUNTIME_US: i64 = (1 << 44) - 1;
+
 /// A controller that allows controlling the `cpu` subsystem of a Cgroup.
 ///
 /// In essence, it allows gathering information about how much the tasks inside the control group
@@ -157,9 +160,15 @@ impl ControllerInternal for CpuController {
         // get the resources that apply to this controller
         let res: &CpuResources = &res.cpu;
 
+        let quota = self.validate_cfs_quota_and_period(res.quota, res.period)?;
+        let other_writes = res.period.is_some() || res.shares.is_some();
+        let (early_burst, late_burst) = self.split_cfs_burst(quota, res.burst, other_writes)?;
+
         update_and_test!(self, set_shares, res.shares, shares);
+        update_and_test!(self, set_cfs_burst, early_burst, cfs_burst);
         update_and_test!(self, set_cfs_period, res.period, cfs_period);
-        update_and_test!(self, set_cfs_quota, res.quota, cfs_quota);
+        update_and_test!(self, set_cfs_quota, quota, cfs_quota);
+        update_and_test!(self, set_cfs_burst, late_burst, cfs_burst);
 
         res.attrs.iter().for_each(|(k, v)| {
             let _ = self.set(k, v);
@@ -263,21 +272,9 @@ impl CpuController {
         self.open_path(file, false).and_then(read_u64_from)
     }
 
-    /// Specify a period (when using the CFS scheduler) of time in microseconds for how often this
-    /// control group's access to the CPU should be reallocated.
+    /// Set the CFS period in microseconds, from 1,000 to 1,000,000 inclusive.
     pub fn set_cfs_period(&self, us: u64) -> Result<()> {
-        if self.v2 {
-            return self.set_cfs_quota_and_period(None, Some(us));
-        }
-        self.open_path("cpu.cfs_period_us", true)
-            .and_then(|mut file| {
-                file.write_all(us.to_string().as_ref()).map_err(|e| {
-                    Error::with_cause(
-                        WriteFailed("cpu.cfs_period_us".to_string(), us.to_string()),
-                        e,
-                    )
-                })
-            })
+        self.set_cfs_quota_and_period(None, Some(us))
     }
 
     /// Retrieve the period of time of how often this cgroup's access to the CPU should be
@@ -293,21 +290,10 @@ impl CpuController {
             .and_then(read_u64_from)
     }
 
-    /// Specify a quota (when using the CFS scheduler) of time in microseconds for which all tasks
-    /// in this control group can run during one period (see: `set_cfs_period()`).
+    /// Set the CFS quota in microseconds per period. A finite quota must be at least
+    /// 1,000 microseconds. A negative quota removes the limit, as does zero on v2.
     pub fn set_cfs_quota(&self, us: i64) -> Result<()> {
-        if self.v2 {
-            return self.set_cfs_quota_and_period(Some(us), None);
-        }
-        self.open_path("cpu.cfs_quota_us", true)
-            .and_then(|mut file| {
-                file.write_all(us.to_string().as_ref()).map_err(|e| {
-                    Error::with_cause(
-                        WriteFailed("cpu.cfs_quota_us".to_string(), us.to_string()),
-                        e,
-                    )
-                })
-            })
+        self.set_cfs_quota_and_period(Some(us), None)
     }
 
     /// Retrieve the quota of time for which all tasks in this cgroup can run during one period, in
@@ -324,13 +310,38 @@ impl CpuController {
             .and_then(read_i64_from)
     }
 
+    /// Check the bounds from Linux's `tg_set_cfs_bandwidth` before any writes.
+    /// Return the quota as it will be read back, with unlimited mapped to -1.
+    pub(crate) fn validate_cfs_quota_and_period(
+        &self,
+        quota: Option<i64>,
+        period: Option<u64>,
+    ) -> Result<Option<i64>> {
+        if period.is_some_and(|p| !(1_000..=1_000_000).contains(&p)) {
+            return Err(Error::new(InvalidOperation));
+        }
+
+        match quota {
+            // Only the v2 setter also translates zero to "max".
+            Some(q) if q < 0 || (self.v2 && q == 0) => Ok(Some(-1)),
+            None | Some(1_000..=MAX_RUNTIME_US) => Ok(quota),
+            _ => Err(Error::new(InvalidOperation)),
+        }
+    }
+
+    /// Check both requested values before writing either one. On v1 the writes
+    /// are separate, so a later I/O error can leave the quota changed.
     pub fn set_cfs_quota_and_period(&self, quota: Option<i64>, period: Option<u64>) -> Result<()> {
+        let quota = self.validate_cfs_quota_and_period(quota, period)?;
+        if period.is_some() {
+            self.validate_cfs_pair(quota, None)?;
+        }
         if !self.v2 {
             if let Some(q) = quota {
-                self.set_cfs_quota(q)?;
+                self.set("cpu.cfs_quota_us", &q.to_string())?;
             }
             if let Some(p) = period {
-                self.set_cfs_period(p)?;
+                self.set("cpu.cfs_period_us", &p.to_string())?;
             }
             return Ok(());
         }
@@ -393,6 +404,118 @@ impl CpuController {
                     )
                 })
             })
+    }
+
+    fn cfs_burst_file(&self) -> &'static str {
+        if self.v2 {
+            "cpu.max.burst"
+        } else {
+            "cpu.cfs_burst_us"
+        }
+    }
+
+    /// Whether this control group has a CFS burst to set. That requires Linux 5.14 or later and,
+    /// on cgroup v2, the `cpu` controller enabled for the control group.
+    ///
+    /// Returns `Ok(false)` only when the cgroup exists but has no burst file.
+    /// A missing cgroup or any other inspection failure returns an error.
+    pub fn cfs_burst_supported(&self) -> Result<bool> {
+        let dir = self.get_path();
+        let path = dir.join(self.cfs_burst_file());
+        match std::fs::metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // ENOENT can also mean the cgroup itself is missing.
+                let metadata = std::fs::metadata(dir)
+                    .map_err(|e| Error::with_cause(ReadFailed(dir.display().to_string()), e))?;
+                if !metadata.is_dir() {
+                    return Err(Error::new(InvalidPath));
+                }
+                Ok(false)
+            }
+            Err(e) => Err(Error::with_cause(ReadFailed(path.display().to_string()), e)),
+        }
+    }
+
+    fn validate_cfs_burst(us: u64) -> Result<()> {
+        // Linux's tg_set_cfs_burst converts microseconds to u64 nanoseconds
+        // even when the quota is unlimited.
+        if us.checked_mul(1_000).is_none() {
+            return Err(Error::new(InvalidOperation));
+        }
+        Ok(())
+    }
+
+    /// Check the resulting pair without scheduling writes for omitted fields.
+    fn validate_cfs_pair(&self, quota: Option<i64>, burst: Option<u64>) -> Result<()> {
+        let (q, b) = match (quota, burst) {
+            (Some(q), Some(b)) => (q, b),
+            (None, Some(b)) => (self.cfs_quota()?, b),
+            (Some(q), None) if q > 0 && self.cfs_burst_supported()? => (q, self.cfs_burst()?),
+            _ => return Ok(()),
+        };
+        if q > 0 {
+            let runtime = q.checked_add_unsigned(b);
+            if b > q as u64 || runtime.is_none_or(|us| us > MAX_RUNTIME_US) {
+                return Err(Error::new(InvalidOperation));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(burst_before_quota, burst_after_quota)` with at most one value set.
+    /// When the update also writes period or shares, use the current value of
+    /// an omitted quota or burst to validate the pair before those writes.
+    /// For a single setting the kernel checks the pair at write time.
+    ///
+    /// For a finite quota, the kernel requires `burst <= quota` and
+    /// `quota + burst <= max_cfs_runtime`. Write a smaller or unchanged burst first
+    /// and a larger burst last. This pairs the smaller burst with both quotas, so
+    /// the intermediate state satisfies both bounds when the old and new pairs do.
+    pub(crate) fn split_cfs_burst(
+        &self,
+        quota: Option<i64>,
+        burst: Option<u64>,
+        other_writes: bool,
+    ) -> Result<(Option<u64>, Option<u64>)> {
+        if let Some(b) = burst {
+            Self::validate_cfs_burst(b)?;
+        }
+        if other_writes || (quota.is_some() && burst.is_some()) {
+            self.validate_cfs_pair(quota, burst)?;
+        }
+
+        if let (Some(_), Some(b)) = (quota, burst) {
+            if b <= self.cfs_burst()? {
+                return Ok((burst, None));
+            }
+        }
+        Ok((None, burst))
+    }
+
+    /// Specify a burst (when using the CFS scheduler) of time in microseconds for which all tasks
+    /// in this control group can run beyond the quota in one period, out of the quota they left
+    /// unused in earlier periods (see: `set_cfs_quota()`).
+    ///
+    /// The burst must fit in a `u64` when converted to nanoseconds.
+    /// For a finite quota, the burst must fit within the quota and their sum must stay
+    /// within the kernel's runtime limit. Requires Linux 5.14 or later.
+    /// See [`cfs_burst_supported`](Self::cfs_burst_supported).
+    pub fn set_cfs_burst(&self, us: u64) -> Result<()> {
+        Self::validate_cfs_burst(us)?;
+        let file_name = self.cfs_burst_file();
+        self.open_path(file_name, true).and_then(|mut file| {
+            file.write_all(us.to_string().as_ref()).map_err(|e| {
+                Error::with_cause(WriteFailed(file_name.to_string(), us.to_string()), e)
+            })
+        })
+    }
+
+    /// Retrieve the burst of time for which all tasks in this cgroup can run beyond the quota in
+    /// one period, in microseconds.
+    pub fn cfs_burst(&self) -> Result<u64> {
+        self.open_path(self.cfs_burst_file(), false)
+            .and_then(read_u64_from)
     }
 }
 
@@ -527,6 +650,18 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             TestDir(dir)
         }
+
+        fn cpu_with_cfs_limits(&self, v2: bool) -> CpuController {
+            let c = CpuController::new(self.0.clone(), self.0.clone(), v2);
+            if v2 {
+                std::fs::write(self.0.join("cpu.max"), "50000 100000\n").unwrap();
+            } else {
+                std::fs::write(self.0.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+                std::fs::write(self.0.join("cpu.cfs_period_us"), "100000\n").unwrap();
+            }
+            c.set_cfs_burst(10000).unwrap();
+            c
+        }
     }
 
     impl Drop for TestDir {
@@ -547,5 +682,315 @@ mod tests {
 
         std::fs::write(dir.0.join("cpu.stat"), "usage_usec 7\n").unwrap();
         assert_eq!(c.cpu_stat().unwrap().usage, Some(Duration::from_micros(7)));
+    }
+
+    #[test]
+    fn test_cfs_burst_order_at_runtime_limit() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = CpuController::new(dir.0.clone(), dir.0.clone(), v2);
+            if v2 {
+                std::fs::write(dir.0.join("cpu.max"), "max 100000\n").unwrap();
+            }
+            c.set_cfs_quota(MAX_RUNTIME_US).unwrap();
+            c.set_cfs_burst(0).unwrap();
+
+            // An explicit zero still schedules a burst write before the quota.
+            assert_eq!(
+                c.split_cfs_burst(Some(50000), Some(0), false).unwrap(),
+                (Some(0), None)
+            );
+
+            // Even a 1 us burst would exceed the limit with the current quota.
+            for quota in [-1, MAX_RUNTIME_US - 1] {
+                assert_eq!(
+                    c.split_cfs_burst(Some(quota), Some(1), false).unwrap(),
+                    (None, Some(1))
+                );
+            }
+
+            // In the reverse direction the burst must drop before raising the quota.
+            c.set_cfs_quota(MAX_RUNTIME_US - 1).unwrap();
+            c.set_cfs_burst(1).unwrap();
+            assert_eq!(
+                c.split_cfs_burst(Some(MAX_RUNTIME_US), Some(0), false)
+                    .unwrap(),
+                (Some(0), None)
+            );
+
+            // An unchanged burst keeps its place before the quota write.
+            assert_eq!(
+                c.split_cfs_burst(Some(-1), Some(1), false).unwrap(),
+                (Some(1), None)
+            );
+        }
+    }
+
+    #[test]
+    fn test_cfs_burst_nanosecond_limit() {
+        let max_us = u64::MAX / 1_000;
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = CpuController::new(dir.0.clone(), dir.0.clone(), v2);
+            c.set_cfs_burst(0).unwrap();
+
+            for quota in [None, Some(-1)] {
+                assert_eq!(
+                    c.split_cfs_burst(quota, Some(max_us), false).unwrap(),
+                    (None, Some(max_us))
+                );
+                let err = c
+                    .split_cfs_burst(quota, Some(max_us + 1), false)
+                    .unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+            }
+
+            let err = c.set_cfs_burst(max_us + 1).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+            assert_eq!(c.cfs_burst().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn test_invalid_cfs_pair_preserves_quota_and_burst() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = CpuController::new(dir.0.clone(), dir.0.clone(), v2);
+            let (file, value) = if v2 {
+                ("cpu.max", "100000 100000\n")
+            } else {
+                ("cpu.cfs_quota_us", "100000\n")
+            };
+            std::fs::write(dir.0.join(file), value).unwrap();
+
+            for (initial_burst, quota, burst) in [
+                // Burst exceeds quota, whether decreasing or increasing.
+                (90000, 50000, 80000),
+                (90000, 50000, 120000),
+                // Quota alone exceeds the limit, even with no burst.
+                (90000, MAX_RUNTIME_US + 1, 0),
+                // The sum exceeds the limit in either write order.
+                (0, MAX_RUNTIME_US, 1),
+                (90000, MAX_RUNTIME_US, 1),
+                // Extreme inputs must not wrap during validation.
+                (0, i64::MAX, 1),
+                (0, 50000, u64::MAX),
+                // Reject the burst before removing the existing quota.
+                (90000, -1, u64::MAX),
+            ] {
+                c.set_cfs_burst(initial_burst).unwrap();
+                let res = Resources {
+                    cpu: CpuResources {
+                        quota: Some(quota),
+                        burst: Some(burst),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let err = c.apply(&res).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+                assert_eq!(c.cfs_quota().unwrap(), 100000);
+                assert_eq!(c.cfs_burst().unwrap(), initial_burst);
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_cfs_quota_or_period_preserves_bandwidth() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = dir.cpu_with_cfs_limits(v2);
+            let assert_unchanged = || {
+                assert_eq!(c.cfs_quota().unwrap(), 50000);
+                assert_eq!(c.cfs_period().unwrap(), 100000);
+                assert_eq!(c.cfs_burst().unwrap(), 10000);
+            };
+
+            for (quota, period, burst) in [
+                // A smaller burst would otherwise be written first.
+                (Some(500), None, Some(250)),
+                (Some(100000), Some(1_000_001), Some(5000)),
+                // A larger burst would be deferred until after the quota and period.
+                (Some(100000), Some(500), Some(80000)),
+                // Check the bounds even when no burst was requested.
+                (Some(999), Some(50000), None),
+                (Some(MAX_RUNTIME_US + 1), Some(50000), None),
+                (Some(-1), Some(999), None),
+                (None, Some(0), None),
+                // The current burst exceeds the new quota or its remaining runtime.
+                (Some(5000), Some(200000), None),
+                (Some(MAX_RUNTIME_US), Some(200000), None),
+            ] {
+                let res = Resources {
+                    cpu: CpuResources {
+                        quota,
+                        period,
+                        burst,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let err = c.apply(&res).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+                assert_unchanged();
+
+                let err = c.set_cfs_quota_and_period(quota, period).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+                assert_unchanged();
+            }
+
+            // A burst above the current quota must not leave the period changed.
+            let res = Resources {
+                cpu: CpuResources {
+                    period: Some(200000),
+                    burst: Some(80000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let err = c.apply(&res).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+            assert_unchanged();
+
+            // The same request is valid with an unlimited quota.
+            c.set_cfs_quota(-1).unwrap();
+            c.apply(&res).unwrap();
+            assert_eq!(c.cfs_quota().unwrap(), -1);
+            assert_eq!(c.cfs_period().unwrap(), 200000);
+            assert_eq!(c.cfs_burst().unwrap(), 80000);
+        }
+    }
+
+    #[test]
+    fn test_partial_cfs_updates_with_shares() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = dir.cpu_with_cfs_limits(v2);
+            c.set_shares(100).unwrap();
+
+            for (quota, burst) in [(Some(5000), None), (None, Some(80000))] {
+                let res = Resources {
+                    cpu: CpuResources {
+                        shares: Some(200),
+                        quota,
+                        burst,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let err = c.apply(&res).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+                assert_eq!(c.shares().unwrap(), 100);
+                assert_eq!(c.cfs_quota().unwrap(), 50000);
+                assert_eq!(c.cfs_burst().unwrap(), 10000);
+            }
+        }
+    }
+
+    #[test]
+    fn test_unparseable_current_burst_preserves_period() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = dir.cpu_with_cfs_limits(v2);
+            std::fs::write(dir.0.join(c.cfs_burst_file()), "invalid\n").unwrap();
+
+            let res = Resources {
+                cpu: CpuResources {
+                    quota: Some(60000),
+                    period: Some(200000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let err = c.apply(&res).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::ParseError);
+            assert_eq!(c.cfs_quota().unwrap(), 50000);
+            assert_eq!(c.cfs_period().unwrap(), 100000);
+        }
+    }
+
+    #[test]
+    fn test_cfs_quota_and_period_boundaries() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = CpuController::new(dir.0.clone(), dir.0.clone(), v2);
+            if v2 {
+                std::fs::write(dir.0.join("cpu.max"), "max 100000\n").unwrap();
+            }
+
+            for (q, p) in [(-1, 100000), (1000, 1000), (MAX_RUNTIME_US, 1_000_000)] {
+                c.set_cfs_quota_and_period(Some(q), Some(p)).unwrap();
+                assert_eq!(c.cfs_quota().unwrap(), q);
+                assert_eq!(c.cfs_period().unwrap(), p);
+            }
+
+            let res = Resources {
+                cpu: CpuResources {
+                    quota: Some(0),
+                    period: Some(50000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            if v2 {
+                c.apply(&res).unwrap();
+                assert_eq!(c.cfs_quota().unwrap(), -1);
+                assert_eq!(c.cfs_period().unwrap(), 50000);
+            } else {
+                let err = c.apply(&res).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidOperation);
+                assert_eq!(c.cfs_quota().unwrap(), MAX_RUNTIME_US);
+                assert_eq!(c.cfs_period().unwrap(), 1_000_000);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cfs_burst_support() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let group = dir.0.join("group");
+            let c = CpuController::new(group.clone(), dir.0.clone(), v2);
+
+            let err = c.cfs_burst_supported().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ErrorKind::ReadFailed(group.display().to_string())
+            );
+            let cause = std::error::Error::source(&err)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.raw_os_error(), Some(libc::ENOENT));
+
+            std::fs::create_dir(&group).unwrap();
+            assert!(!c.cfs_burst_supported().unwrap());
+
+            std::fs::write(group.join(c.cfs_burst_file()), "100000\n").unwrap();
+            assert!(c.cfs_burst_supported().unwrap());
+            assert_eq!(c.cfs_burst().unwrap(), 100000);
+        }
+    }
+
+    #[test]
+    fn test_cfs_burst_support_propagates_metadata_errors() {
+        for v2 in [false, true] {
+            let dir = TestDir::new();
+            let c = CpuController::new(dir.0.clone(), dir.0.clone(), v2);
+            let path = dir.0.join(c.cfs_burst_file());
+
+            // A self-referencing symlink fails even when the test runs as root.
+            std::os::unix::fs::symlink(c.cfs_burst_file(), &path).unwrap();
+            let err = c.cfs_burst_supported().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ErrorKind::ReadFailed(path.display().to_string())
+            );
+            let cause = std::error::Error::source(&err)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.raw_os_error(), Some(libc::ELOOP));
+        }
     }
 }
