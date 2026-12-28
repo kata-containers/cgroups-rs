@@ -65,8 +65,9 @@ impl FsManager {
         self.cgroup.exists()
     }
 
-    /// Create an instance of FsManager. The cgroups won't be created until
-    /// `apply()` is called.
+    /// Load a cgroup without creating it. [`Manager::add_proc`] and
+    /// [`Manager::add_thread`] create it on demand and repair a missing v1
+    /// misc directory before attachment.
     pub fn new(base: &str) -> Result<Self> {
         let paths = parse_cgroup_subsystems()?;
         let mounts = parse_cgroup_mountinfo(&paths)?;
@@ -1130,6 +1131,7 @@ mod tests {
     use nix::unistd::Pid;
     use oci_spec::runtime::{LinuxCpuBuilder, LinuxMemoryBuilder, LinuxResourcesBuilder};
 
+    use crate::fs::misc::MiscController;
     use crate::manager::fs::*;
     use crate::manager::tests::{MEMORY_1G, MEMORY_2G, MEMORY_512M};
     use crate::tests::spawn_sleep_inf;
@@ -1268,6 +1270,41 @@ mod tests {
             assert!(Path::new(&path).exists(), "Cgroup {} does not exist", path);
         }
 
+        manager.destroy().unwrap();
+    }
+
+    #[test]
+    fn test_v1_attach_to_existing_cgroup_without_misc() {
+        skip_if_cgroups_v2!();
+        let mut manager = new_manager();
+        let Some(misc) = manager.cgroup.controller_of::<MiscController>().cloned() else {
+            eprintln!("Skipping test without a v1 misc hierarchy");
+            return;
+        };
+        let Some(pids) = manager.cgroup.controller_of::<PidController>().cloned() else {
+            eprintln!("Skipping test without a v1 pids hierarchy");
+            return;
+        };
+        if misc.path() == pids.path() {
+            eprintln!("Skipping test with co-mounted pids and misc");
+            return;
+        }
+        manager.create_cgroups().unwrap();
+        for attach in [FsManager::add_proc, FsManager::add_thread] {
+            misc.delete().unwrap();
+            assert!(manager.exists());
+
+            let mut child = spawn_sleep_inf();
+            let pid = CgroupPid::from(&child);
+            let result = attach(&mut manager, pid);
+            let pids_tasks = pids.tasks();
+            let misc_tasks = misc.tasks();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            result.unwrap();
+            assert!(pids_tasks.contains(&pid));
+            assert!(misc_tasks.contains(&pid));
+        }
         manager.destroy().unwrap();
     }
 
